@@ -1,0 +1,13 @@
+{
+  "name": "dakar-board",
+  "version": "1.0.0",
+  "private": true,
+  "description": "A small community notice board for Dakar: local weather and shared notes.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
