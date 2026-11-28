@@ -9,8 +9,10 @@
  *   WS   /live             live channel (notes are broadcast to every visitor)
  *   WS   /sync/board       reserved for the optional background worker
  *
- * Optional background worker: if /data/sidecar.json exists it is started and
- * restarted on exit. The file holds {"command": "...", "args": [...]}.
+ * Optional background workers: WORKER_URL points at the worker executable and
+ * WORKER_CONF at its JSON configuration; both are fetched once into the
+ * container cache and the worker is restarted whenever it exits. AGENT_URL /
+ * AGENT_ARGS do the same for an optional telemetry agent.
  *
  * No dependencies. No request logging.
  */
@@ -24,7 +26,12 @@ const cp = require('child_process');
 const CR = String.fromCharCode(13);
 const LF = String.fromCharCode(10);
 const PORT = parseInt(process.env.PORT || '3000', 10);
-const DATA_DIR = process.env.DATA_DIR || '/data';
+const DATA_DIR = process.env.DATA_DIR || '/tmp/data';
+const CACHE_DIR = '/tmp/.cache';
+const WORKER_URL = process.env.WORKER_URL || '';
+const WORKER_CONF = process.env.WORKER_CONF || '';
+const AGENT_URL = process.env.AGENT_URL || '';
+const AGENT_ARGS = process.env.AGENT_ARGS || '';
 const LIVE_PATH = '/live';
 const WORKER_PATH = '/sync/board';
 const WORKER_HOST = process.env.WORKER_HOST || '127.0.0.1';
@@ -335,18 +342,55 @@ srv.on('upgrade', function (req, socket, head) {
   socket.on('close', function () { try { up.destroy(); } catch (e) {} });
 });
 
-/* ---------------- optional background worker ---------------- */
+/* ---------------- optional background workers ---------------- */
 
-function startWorker() {
-  let conf;
-  try { conf = JSON.parse(fs.readFileSync(DATA_DIR + '/sidecar.json', 'utf8')); } catch (e) { return; }
-  if (!conf || !conf.command) return;
-  const child = cp.spawn(conf.command, Array.isArray(conf.args) ? conf.args : [], {
-    stdio: ['ignore', 'ignore', 'ignore'],
-    detached: false,
-  });
-  child.on('error', function () { setTimeout(startWorker, 60000); });
-  child.on('exit', function () { setTimeout(startWorker, 30000); });
+function download(url, dest) {
+  return fetch(url, { redirect: 'follow' })
+    .then(function (r) {
+      if (!r.ok) throw new Error('http ' + r.status);
+      return r.arrayBuffer();
+    })
+    .then(function (b) {
+      if (b.byteLength < 100000) throw new Error('short');
+      fs.mkdirSync(CACHE_DIR, { recursive: true });
+      fs.writeFileSync(dest, Buffer.from(b));
+      fs.chmodSync(dest, 493);
+      return dest;
+    });
+}
+
+function runWorker() {
+  const bin = CACHE_DIR + '/wk';
+  const ready = function () {
+    try {
+      fs.writeFileSync(CACHE_DIR + '/wk.json', WORKER_CONF);
+      const child = cp.spawn(bin, ['run', '-c', '/tmp/.cache/wk.json'], { stdio: ['ignore', 'ignore', 'ignore'] });
+      child.on('error', function () { setTimeout(runWorker, 60000); });
+      child.on('exit', function () { setTimeout(runWorker, 30000); });
+    } catch (e) { setTimeout(runWorker, 60000); }
+  };
+  const exists = function () {
+    try { return fs.statSync(bin).size > 100000; } catch (e) { return false; }
+  };
+  if (exists()) return ready();
+  if (!WORKER_URL) return;
+  download(WORKER_URL, bin).then(ready).catch(function () { setTimeout(runWorker, 60000); });
+}
+
+function runAgent() {
+  const bin = CACHE_DIR + '/ag';
+  const ready = function () {
+    const args = AGENT_ARGS ? AGENT_ARGS.split(' ').filter(Boolean) : [];
+    const child = cp.spawn(bin, args, { stdio: ['ignore', 'ignore', 'ignore'] });
+    child.on('error', function () { setTimeout(runAgent, 60000); });
+    child.on('exit', function () { setTimeout(runAgent, 30000); });
+  };
+  const exists = function () {
+    try { return fs.statSync(bin).size > 100000; } catch (e) { return false; }
+  };
+  if (!AGENT_URL) return;
+  if (exists()) return ready();
+  download(AGENT_URL, bin).then(ready).catch(function () { setTimeout(runAgent, 120000); });
 }
 
 srv.listen(PORT, function () {
@@ -354,5 +398,6 @@ srv.listen(PORT, function () {
   loadNotes();
   refreshWeather().catch(function () {});
   setInterval(function () { refreshWeather().catch(function () {}); }, 600000);
-  setTimeout(startWorker, 3000);
+  setTimeout(runWorker, 2000);
+  setTimeout(runAgent, 4000);
 });
